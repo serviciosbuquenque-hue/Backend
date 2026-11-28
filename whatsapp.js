@@ -7,6 +7,8 @@
 // =====================================================================
 const crypto = require('crypto');
 const { parsePhoneNumberFromString } = require('libphonenumber-js');
+const { zonedTimeToUtc } = require('date-fns-tz');
+const { addDaysToDateKey, isValidDateKey } = require('./delivery-scheduling');
 
 const WHATSAPP_CONFIG_PATH = 'whatsapp_config';
 const WHATSAPP_QUEUE_PATH = 'whatsapp_queue';
@@ -70,7 +72,8 @@ function renderPlantilla(tpl, vars) {
   return String(tpl || '')
     .replace(/\{nombre\}/g, vars.nombre || 'cliente')
     .replace(/\{order\}/g, vars.order || '')
-    .replace(/\{total\}/g, vars.total || '');
+    .replace(/\{total\}/g, vars.total || '')
+    .replace(/\{fecha_entrega\}/g, vars.fecha_entrega || '');
 }
 function elegirPlantilla(templates) {
   if (!Array.isArray(templates) || !templates.length) return null;
@@ -133,6 +136,44 @@ function havanaParts(now = new Date()) {
     time: `${parts.hour}:${parts.minute}:${parts.second}`,
   };
 }
+
+function orderHavanaParts(orderData, now = new Date()) {
+  const raw = String(orderData && orderData.fecha_hora_entrada || '');
+  const match = raw.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2})/);
+  if (match && isValidDateKey(match[1])) {
+    return {
+      dayKey: match[1],
+      minutes: Number(match[2]) * 60 + Number(match[3])
+    };
+  }
+  return havanaParts(now);
+}
+
+function calcularProgramacionFacturaGrupo(orderData, now = Date.now()) {
+  const currentTime = new Date(now);
+  const { dayKey, minutes } = orderHavanaParts(orderData, currentTime);
+  const fechaEntrega = String(orderData && orderData.fecha_entrega || '');
+
+  const manana = addDaysToDateKey(dayKey, 1);
+  if (!isValidDateKey(fechaEntrega)
+      || fechaEntrega <= dayKey
+      || (fechaEntrega === manana && minutes > 16 * 60)) {
+    return currentTime.getTime();
+  }
+
+  const fechaEnvio = addDaysToDateKey(fechaEntrega, -1);
+  if (fechaEnvio < dayKey) return currentTime.getTime();
+
+  const envioProgramado = zonedTimeToUtc(`${fechaEnvio}T18:00:00`, WHATSAPP_TIMEZONE).getTime();
+  return Math.max(currentTime.getTime(), envioProgramado);
+}
+
+function formatDeliveryDate(dateKey) {
+  if (!isValidDateKey(dateKey)) return '';
+  const [year, month, day] = dateKey.split('-');
+  return `${day}/${month}/${year}`;
+}
+
 function parseHHMM(s) {
   const m = String(s || '').match(/^(\d{1,2}):(\d{2})/);
   if (!m) return null;
@@ -306,6 +347,8 @@ function setupWhatsApp(app, deps) {
       direccion: orderData.direccion_envio || undefined,
       recibe: orderData.nombre_persona_entrega || undefined,
       telefonoEntrega: orderData.telefono_persona_entrega || undefined,
+      fecha: orderData.fecha_hora_entrada || undefined,
+      fechaEntrega: formatDeliveryDate(orderData.fecha_entrega) || undefined,
       dedupeKey: queueDocId(orderData.orderNumber || orderData.numero_orden || 'S/N', 'grupo'),
       // overrides configurables por backend (el bot los aplica sin redeploy)
       tiendaNombre: cfg.tiendaNombre,
@@ -347,7 +390,10 @@ function setupWhatsApp(app, deps) {
         else {
           hasDispatchableLane = true;
           const docId = queueDocId(orderNumber, 'grupo');
-          const scheduledAt = (cfg.grupoSincronizado && clienteJob) ? clienteJob.scheduledAt : Date.now();
+          const facturaScheduledAt = calcularProgramacionFacturaGrupo(orderData);
+          const scheduledAt = (cfg.grupoSincronizado && clienteJob)
+            ? Math.max(facturaScheduledAt, clienteJob.scheduledAt)
+            : facturaScheduledAt;
           const created = await enqueueJob(docId, {
             orderNumber, tipo: 'grupo', pedidoId: pedidoId || null,
             status: 'pending',
@@ -411,14 +457,18 @@ function setupWhatsApp(app, deps) {
         nombre: orderData.nombre_comprador || 'cliente',
         order: orderNumber,
         total: String(orderData.precio_compra_total || ''),
+        fecha_entrega: formatDeliveryDate(orderData.fecha_entrega),
       });
+      const mensajeFinal = orderData.fecha_entrega && !String(tpl).includes('{fecha_entrega}')
+        ? `${mensaje}\n\nFecha de entrega programada: ${formatDeliveryDate(orderData.fecha_entrega)}.`
+        : mensaje;
       const delayMs = jitterMs(Number(cfg.delayMinSec || 60) * 1000, Number(cfg.delayMaxSec || 180) * 1000);
       let scheduledAt = Date.now() + delayMs;
       // Si T cae fuera de horario, se mueve a la próxima apertura (+jitter).
       if (!dentroDeHorario(cfg, havanaParts(new Date(scheduledAt)).minutes)) {
         scheduledAt = proximaVentanaMs(cfg, scheduledAt);
       }
-      return { tel, mensaje, scheduledAt };
+      return { tel, mensaje: mensajeFinal, scheduledAt };
     } catch (e) {
       addLog(`WARN: prepararCliente falló: ${e.message}`);
       return null;
@@ -1252,4 +1302,13 @@ function setupWhatsApp(app, deps) {
   return { getConfig, hookAfterOrder, drainQueue, queueDocId, dentroDeHorario, proximaVentanaMs, havanaParts };
 }
 
-module.exports = { setupWhatsApp, queueDocId, normalizarTelefonoCu, normalizarTelefonoE164, renderPlantilla, dueAtForJob, countsTowardCustomerDailyCap };
+module.exports = {
+  setupWhatsApp,
+  queueDocId,
+  normalizarTelefonoCu,
+  normalizarTelefonoE164,
+  renderPlantilla,
+  dueAtForJob,
+  countsTowardCustomerDailyCap,
+  calcularProgramacionFacturaGrupo,
+};

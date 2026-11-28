@@ -14,6 +14,7 @@ const compression = require('compression');
 const { setupWhatsApp: setupWhatsAppMod } = require('./whatsapp');
 const { addRecord: addStatsSummaryRecord, buildSummaryFromRecords, createEmptySummary, toSummaryResponse } = require('./stats-summary');
 const { createPresenceTracker } = require('./analytics-presence');
+const { isValidDateKey, resolveDeliveryDate } = require('./delivery-scheduling');
 
 const admin = require('firebase-admin');
 
@@ -1533,6 +1534,7 @@ async function sanitizarComprasYTotal(comprasInput) {
     const packMap = await getPackMap();
 
     const comprasSaneadas = [];
+    const deliveryRuleItems = [];
     let total = 0;
 
     for (const item of lista) {
@@ -1553,6 +1555,28 @@ async function sanitizarComprasYTotal(comprasInput) {
         const nombreFinal = itemInventario && itemInventario.nombre
             ? itemInventario.nombre
             : String(item.name || item.nombre || 'Producto').trim() || 'Producto';
+        const deliveryRuleNames = [];
+        const addDeliveryRuleName = value => {
+            if (typeof value === 'string' && value.trim()) deliveryRuleNames.push(value.trim());
+        };
+        if (itemInventario) {
+            addDeliveryRuleName(itemInventario.nombre);
+            addDeliveryRuleName(itemInventario.descripcion);
+            if (esPack) {
+                (Array.isArray(itemInventario.caracteristicas) ? itemInventario.caracteristicas : [])
+                    .forEach(addDeliveryRuleName);
+                (Array.isArray(itemInventario.productos) ? itemInventario.productos : []).forEach(component => {
+                    const componentRef = typeof component === 'string' ? { id: component } : component;
+                    if (!componentRef || typeof componentRef !== 'object') return;
+                    const resolvedComponent = resolverProductoDesdeCompra(componentRef, productMap);
+                    if (!resolvedComponent || !resolvedComponent.producto) return;
+                    addDeliveryRuleName(resolvedComponent.producto.nombre);
+                    addDeliveryRuleName(resolvedComponent.producto.descripcion);
+                });
+            }
+        } else {
+            addDeliveryRuleName(nombreFinal);
+        }
 
         const precioUnitarioRedondeado = itemInventario
             ? calcularPrecioAutoritativo(itemInventario)
@@ -1581,9 +1605,14 @@ async function sanitizarComprasYTotal(comprasInput) {
             quantity: cantidadFinal,
             type: esPack ? 'pack' : 'product'
         });
+        deliveryRuleItems.push({ name: nombreFinal, deliveryRuleNames });
     }
 
-    return { compras: comprasSaneadas, total: Math.round(total * 100) / 100 };
+    return {
+        compras: comprasSaneadas,
+        total: Math.round(total * 100) / 100,
+        deliveryRuleItems
+    };
 }
 
 async function persistSecondaryProductMap(productMap) {
@@ -2401,22 +2430,46 @@ app.post("/guardar-estadistica", rateLimitMiddleware, async (req, res) => {
                         return res.json({
                             message: "Estadística guardada correctamente",
                             orderNumber: existingPedido.orderNumber || existingPedido.numero_orden || null,
-                            pedidoId: existingPedidoId
+                            pedidoId: existingPedidoId,
+                            fecha_entrega: existingPedido.fecha_entrega || null
                         });
                     }
                 }
             }
 
             let comprasParaGuardar = nuevaEstadistica.compras;
+            let deliveryRuleItems = nuevaEstadistica.compras;
             try {
-                const { compras: comprasSaneadas } = await sanitizarComprasYTotal(nuevaEstadistica.compras);
+                const {
+                    compras: comprasSaneadas,
+                    deliveryRuleItems: reglasEntrega
+                } = await sanitizarComprasYTotal(nuevaEstadistica.compras);
                 if (comprasSaneadas.length > 0) {
                     comprasParaGuardar = comprasSaneadas;
+                    deliveryRuleItems = reglasEntrega;
                 } else {
                     addLog('WARN: sanitizarComprasYTotal no resolvió ningún item; se guardan las compras originales sin sanear.');
                 }
             } catch (sanitizeErr) {
                 addLog(`WARN: No se pudieron sanear las compras antes de guardar el pedido: ${sanitizeErr && sanitizeErr.message ? sanitizeErr.message : sanitizeErr}`);
+                return res.status(503).json({
+                    success: false,
+                    error: 'productos_no_validados',
+                    message: 'No pudimos validar los productos para programar la entrega. Intenta de nuevo.'
+                });
+            }
+
+            let fechaEntrega;
+            try {
+                fechaEntrega = resolveDeliveryDate(nuevaEstadistica.fecha_entrega, deliveryRuleItems);
+            } catch (deliveryError) {
+                addLog(`Pedido rechazado por fecha de entrega inválida: ${deliveryError.message}`);
+                return res.status(400).json({
+                    success: false,
+                    error: deliveryError.code || 'fecha_entrega_invalida',
+                    message: deliveryError.message,
+                    fecha_entrega_minima: deliveryError.minimumDate || null
+                });
             }
 
             let stockResultado;
@@ -2468,6 +2521,7 @@ app.post("/guardar-estadistica", rateLimitMiddleware, async (req, res) => {
                 direccion_envio: nuevaEstadistica.direccion_envio || "N/A",
                 precio_compra_total: nuevaEstadistica.precio_compra_total || 0,
                 compras: comprasParaGuardar,
+                fecha_entrega: fechaEntrega,
                 orderNumber,
                 numero_orden: orderNumber,
                 stock_decrementado: true,
@@ -2519,7 +2573,8 @@ app.post("/guardar-estadistica", rateLimitMiddleware, async (req, res) => {
                     return res.json({
                         message: "Estadística guardada correctamente",
                         orderNumber: (existingPedido && (existingPedido.orderNumber || existingPedido.numero_orden)) || orderNumber,
-                        pedidoId: claim.pedidoId
+                        pedidoId: claim.pedidoId,
+                        fecha_entrega: existingPedido && existingPedido.fecha_entrega || fechaEntrega
                     });
                 }
             }
@@ -2531,7 +2586,13 @@ app.post("/guardar-estadistica", rateLimitMiddleware, async (req, res) => {
                     await global.whatsappMod.hookAfterOrder(pedidoParaHook, pedidoId);
                 }
             } catch (_) {}
-            return res.json({ message: "Estadística guardada correctamente", orderNumber, pedidoId, stockAfectado: stockResultado.afectados || [] });
+            return res.json({
+                message: "Estadística guardada correctamente",
+                orderNumber,
+                pedidoId,
+                fecha_entrega: fechaEntrega,
+                stockAfectado: stockResultado.afectados || []
+            });
         } else {
             // sin "compras": los stats puros no llevan compras ni datos de
             // comprador/envío. Push O(1), ya no se reescribe el arreglo
@@ -2607,13 +2668,20 @@ app.post('/send-pedido', rateLimitMiddleware, async (req, res) => {
     }
 
     let numeroOrdenResuelto = orderData.orderNumber || orderData.numero_orden || null;
+    let pedidoPersistido = null;
 
-    if (!numeroOrdenResuelto && orderData.pedidoId) {
+    if (orderData.pedidoId) {
         try {
-            const persistedPedido = await getSecondaryPushRecord(PEDIDOS_RTDB_PATH, orderData.pedidoId);
-            if (persistedPedido && (persistedPedido.orderNumber || persistedPedido.numero_orden)) {
-                numeroOrdenResuelto = persistedPedido.orderNumber || persistedPedido.numero_orden;
-                console.log(`🔢 Número de orden recuperado desde pedidoId (${orderData.pedidoId}): ${numeroOrdenResuelto}`);
+            pedidoPersistido = await getSecondaryPushRecord(PEDIDOS_RTDB_PATH, orderData.pedidoId);
+            if (pedidoPersistido) {
+                numeroOrdenResuelto = numeroOrdenResuelto
+                    || pedidoPersistido.orderNumber
+                    || pedidoPersistido.numero_orden
+                    || null;
+                orderData.fecha_entrega = pedidoPersistido.fecha_entrega || orderData.fecha_entrega || null;
+                orderData.fecha_hora_entrada = pedidoPersistido.fecha_hora_entrada || orderData.fecha_hora_entrada;
+                orderData.compras = pedidoPersistido.compras || orderData.compras;
+                console.log(`📅 Fecha de entrega tomada del pedido guardado ${orderData.pedidoId}: ${orderData.fecha_entrega || 'sin fecha'}`);
             }
         } catch (lookupErr) {
             console.warn('⚠️ No se pudo recuperar el pedido secundario para obtener orderNumber:', lookupErr && lookupErr.message ? lookupErr.message : lookupErr);
@@ -2779,6 +2847,7 @@ app.post('/send-pedido', rateLimitMiddleware, async (req, res) => {
                 success: true,
                 message: 'Pedido recibido y guardado en Firebase.',
                 orderNumber: orderData.orderNumber || orderData.numero_orden || null,
+                fecha_entrega: orderData.fecha_entrega || null,
                 pedidoKey: orderData.pedidoId || null,
                 correoSuccess,
                 gasResponse,
@@ -2902,6 +2971,18 @@ async function actualizarPedidoHandler(req, res) {
         delete patch.id; // el id no se modifica
         Object.assign(patch, sanitizePedidoContactPatch(patch));
 
+        if (patch.fecha_entrega !== undefined) {
+            if (patch.fecha_entrega == null || String(patch.fecha_entrega).trim() === '') {
+                patch.fecha_entrega = null;
+            } else {
+                const fecha = String(patch.fecha_entrega).trim();
+                if (!isValidDateKey(fecha)) {
+                    return res.status(400).json({ success: false, message: 'Formato de fecha_entrega inválido. Use una fecha real con formato YYYY-MM-DD.' });
+                }
+                patch.fecha_entrega = fecha;
+            }
+        }
+
         if (Array.isArray(patch.compras)) {
             const { compras, total } = await sanitizarComprasYTotal(patch.compras);
             patch.compras = compras;
@@ -2965,9 +3046,11 @@ app.post('/api/pedidos/:id/asignar', async (req, res) => {
             });
             // fecha_entrega: formato YYYY-MM-DD, opcional
             if (req.body.fecha_entrega !== undefined) {
-                const fecha = String(req.body.fecha_entrega).trim();
-                if (fecha === '' || /^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
+                const fecha = req.body.fecha_entrega == null ? '' : String(req.body.fecha_entrega).trim();
+                if (fecha === '' || isValidDateKey(fecha)) {
                     estadosIniciales.fecha_entrega = fecha || null;
+                } else {
+                    return res.status(400).json({ success: false, message: 'Formato de fecha_entrega inválido. Use una fecha real con formato YYYY-MM-DD.' });
                 }
             }
         }
@@ -3040,11 +3123,11 @@ async function actualizarPedidoAsignadoHandler(req, res) {
 
         // Validar y permitir actualizar fecha_entrega (formato YYYY-MM-DD o vacío/null)
         if (patch.fecha_entrega !== undefined) {
-            const fecha = String(patch.fecha_entrega).trim();
-            if (fecha === '' || /^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
+            const fecha = patch.fecha_entrega == null ? '' : String(patch.fecha_entrega).trim();
+            if (fecha === '' || isValidDateKey(fecha)) {
                 patch.fecha_entrega = fecha || null;
             } else {
-                return res.status(400).json({ success: false, message: 'Formato de fecha_entrega inválido. Use YYYY-MM-DD.' });
+                return res.status(400).json({ success: false, message: 'Formato de fecha_entrega inválido. Use una fecha real con formato YYYY-MM-DD.' });
             }
         }
 

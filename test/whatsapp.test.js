@@ -8,6 +8,8 @@ const {
   normalizarTelefonoCu,
   queueDocId,
   setupWhatsApp,
+  renderPlantilla,
+  calcularProgramacionFacturaGrupo,
 } = require('../whatsapp');
 
 function createDatabase(initial = {}) {
@@ -187,6 +189,54 @@ test('job IDs conservan deduplicación por pedido y tipo', () => {
   assert.equal(queueDocId('BS/42', 'grupo'), 'BS_42__grupo');
 });
 
+test('la factura del grupo se programa según entrega y hora de Cuba', () => {
+  const antesDeLasCuatro = Date.parse('2026-11-28T15:59:00-05:00');
+  const ordenManana = {
+    fecha_entrega: '2026-11-29',
+    fecha_hora_entrada: '2026-11-28 15:59:00'
+  };
+  assert.equal(
+    calcularProgramacionFacturaGrupo(ordenManana, antesDeLasCuatro),
+    Date.parse('2026-11-28T18:00:00-05:00')
+  );
+
+  const despuesDeLasCuatro = Date.parse('2026-11-28T17:00:00-05:00');
+  assert.equal(
+    calcularProgramacionFacturaGrupo({
+      ...ordenManana,
+      fecha_hora_entrada: '2026-11-28 17:00:00'
+    }, despuesDeLasCuatro),
+    despuesDeLasCuatro
+  );
+
+  assert.equal(
+    calcularProgramacionFacturaGrupo({
+      fecha_entrega: '2026-12-01',
+      fecha_hora_entrada: '2026-11-28 17:00:00'
+    }, despuesDeLasCuatro),
+    Date.parse('2026-11-30T18:00:00-05:00')
+  );
+
+  assert.equal(
+    calcularProgramacionFacturaGrupo({
+      fecha_entrega: '2026-11-28',
+      fecha_hora_entrada: '2026-11-28 10:00:00'
+    }, Date.parse('2026-11-28T10:00:00-05:00')),
+    Date.parse('2026-11-28T10:00:00-05:00')
+  );
+});
+
+test('las plantillas de WhatsApp pueden incluir la fecha de entrega', () => {
+  assert.equal(
+    renderPlantilla('Hola {nombre}, orden {order}, entrega {fecha_entrega}.', {
+      nombre: 'Ana',
+      order: 'BS-4',
+      fecha_entrega: '29/11/2026'
+    }),
+    'Hola Ana, orden BS-4, entrega 29/11/2026.'
+  );
+});
+
 test('la prueba predeterminada simula sin contactar al bot y opt-out no se registra', async () => {
   let fetchCalls = 0;
   const { app } = setupTestApp({ fetchFn: async () => { fetchCalls++; } });
@@ -276,11 +326,20 @@ test('el hook del pedido entrega factura y DM al bot sin usar el drain manual', 
   });
 
   try {
+    const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Havana',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(new Date()).map(part => [part.type, part.value]));
+    const todayHavana = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
     const order = {
       orderNumber: 'BS-AUTO-1',
       nombre_comprador: 'Cliente Prueba',
       telefono_comprador: '+53 51234567',
       precio_compra_total: 12,
+      fecha_entrega: todayHavana,
+      fecha_hora_entrada: `${todayHavana} 10:00:00`,
       compras: [{ name: 'Producto', quantity: 1, unitPrice: 12 }],
     };
 
@@ -304,8 +363,13 @@ test('el hook del pedido entrega factura y DM al bot sin usar el drain manual', 
 
     assert.equal(secondary.values['whatsapp_queue/BS-AUTO-1__grupo']?.status, 'sent');
     assert.equal(secondary.values['whatsapp_queue/BS-AUTO-1__cliente']?.status, 'sent');
-    assert.ok(botCalls.some(call => call.url.endsWith('/enviar-factura-grupo')));
-    assert.ok(botCalls.some(call => call.url.endsWith('/notificar-pedido')));
+    const invoiceCall = botCalls.find(call => call.url.endsWith('/enviar-factura-grupo'));
+    const customerCall = botCalls.find(call => call.url.endsWith('/notificar-pedido'));
+    assert.ok(invoiceCall);
+    assert.ok(customerCall);
+    assert.equal(invoiceCall.body.fecha, `${todayHavana} 10:00:00`);
+    assert.equal(invoiceCall.body.fechaEntrega, todayHavana.slice(8, 10) + '/' + todayHavana.slice(5, 7) + '/' + todayHavana.slice(0, 4));
+    assert.match(customerCall.body.mensaje, /Fecha de entrega programada:/);
   } finally {
     if (releaseInvoice) releaseInvoice();
     if (originalBotUrl === undefined) delete process.env.WHATSAPP_BOT_URL;
