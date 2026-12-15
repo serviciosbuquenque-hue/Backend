@@ -15,6 +15,7 @@ const { setupWhatsApp: setupWhatsAppMod } = require('./whatsapp');
 const { addRecord: addStatsSummaryRecord, buildSummaryFromRecords, createEmptySummary, toSummaryResponse } = require('./stats-summary');
 const { createPresenceTracker } = require('./analytics-presence');
 const { isValidDateKey, resolveDeliveryDate } = require('./delivery-scheduling');
+const { hasCustomerIdentity, ordersBelongToSameUser } = require('./customer-identity');
 
 const admin = require('firebase-admin');
 
@@ -1085,25 +1086,6 @@ async function allocateNextOrderNumber() {
 
     const nextNumber = Number(transactionResult.snapshot.val() || 0);
     return `BS-${String(nextNumber).padStart(2, '0')}`;
-}
-
-// Determina si un pedido pertenece al mismo usuario que otro, comparando por
-// teléfono, correo o un id explícito (lo que esté disponible en ambos).
-function ordersBelongToSameUser(a, b) {
-    if (!a || !b) return false;
-    const telA = String(a.telefono_comprador || '').trim();
-    const telB = String(b.telefono_comprador || '').trim();
-    if (telA && telB && telA === telB) return true;
-
-    const mailA = String(a.correo_comprador || '').trim().toLowerCase();
-    const mailB = String(b.correo_comprador || '').trim().toLowerCase();
-    if (mailA && mailA !== 'n/a' && mailA === mailB) return true;
-
-    const idA = a.usuarioId || a.userId || a.id_usuario;
-    const idB = b.usuarioId || b.userId || b.id_usuario;
-    if (idA && idB && String(idA) === String(idB)) return true;
-
-    return false;
 }
 
 // -----------------------------------------------------------------------------
@@ -2815,14 +2797,41 @@ app.post('/send-pedido', rateLimitMiddleware, async (req, res) => {
         // Mismo problema de fire-and-forget aplicaba al push: se espera
         // también, pero un fallo de push NUNCA debe tumbar el pedido (por
         // eso va en su propio try/catch independiente del correo).
+        let customerStatus = 'sin_identificar';
+        if (hasCustomerIdentity(orderData)) {
+            try {
+                const isReturningCustomer = await checkUsuarioReincidente(
+                    orderData,
+                    orderData.pedidoId || null,
+                    orderData.orderNumber || orderData.numero_orden || null
+                );
+                customerStatus = isReturningCustomer ? 'recurrente' : 'nuevo';
+            } catch (identityError) {
+                addLog(`WARN: No se pudo verificar el historial del comprador del pedido ${orderData.orderNumber}: ${identityError && identityError.message ? identityError.message : identityError}`);
+            }
+        }
+
+        const customerStatusLabel = customerStatus === 'nuevo'
+            ? 'Cliente nuevo'
+            : customerStatus === 'recurrente'
+                ? 'Cliente recurrente'
+                : 'Cliente sin identificar';
+        const customerIsNew = customerStatus === 'nuevo'
+            ? 'true'
+            : customerStatus === 'recurrente'
+                ? 'false'
+                : 'unknown';
+
         try {
             const responsePush = await admin.messaging().send({
                 notification: {
                     title: '¡Nuevo Pedido Recibido! 📦',
-                    body: `${nombreComprador} ha comprado un total de $${totalPedido}.`
+                    body: `${customerStatusLabel}: ${nombreComprador} ha comprado un total de $${totalPedido}.`
                 },
                 data: {
                     origen: String(orderData.origen || 'web'),
+                    cliente_estado: customerStatus,
+                    cliente_nuevo: customerIsNew,
                     click_action: 'FLUTTER_NOTIFICATION_CLICK'
                 },
                 topic: 'pedidos'
