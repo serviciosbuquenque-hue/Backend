@@ -12,10 +12,12 @@ const session = require('express-session');
 const bcrypt = require('bcryptjs');
 const compression = require('compression');
 const { setupWhatsApp: setupWhatsAppMod } = require('./whatsapp');
+const { createAuthLoginLimiter } = require('./auth-login-limiter');
 const { addRecord: addStatsSummaryRecord, buildSummaryFromRecords, createEmptySummary, toSummaryResponse } = require('./stats-summary');
 const { createPresenceTracker } = require('./analytics-presence');
 const { isValidDateKey, resolveDeliveryDate } = require('./delivery-scheduling');
 const { hasCustomerIdentity, ordersBelongToSameUser } = require('./customer-identity');
+const { markPedidoEntregadoDesdeReaccion: marcarPedidoEntregadoPorReaccion } = require('./whatsapp-order-reaction');
 
 const admin = require('firebase-admin');
 
@@ -175,6 +177,7 @@ function paginateArray(array, req) {
 const app = express();
 exports.app = app;
 const analyticsPresence = createPresenceTracker();
+const authLoginLimiter = createAuthLoginLimiter();
 
 // Configuración de CORS
 // Asegúrate de tener cargado dotenv al inicio de tu app: require('dotenv').config();
@@ -997,6 +1000,10 @@ function invalidatePushCollection(refPath) {
     if (refPath === PEDIDOS_RTDB_PATH || refPath === PEDIDOS_ASIGNADOS_RTDB_PATH) {
         invalidatePedidosCaches();
     }
+}
+
+async function markPedidoEntregadoDesdeReaccion(pedidoOrigenId) {
+    return marcarPedidoEntregadoPorReaccion(secondaryRtdb, pedidoOrigenId, invalidatePedidosCaches);
 }
 
 async function getSecondaryPushRecord(refPath, id) {
@@ -1959,7 +1966,10 @@ const PUBLIC_ROUTES = [
     { method: 'POST', prefix: '/api/suscribir-pedidos' },
     // Drain WhatsApp: lo llama cron-job.org sin sesión; se protege con
     // x-cron-secret (ver checkCron en whatsapp.js), no con login.
-    { method: 'POST', prefix: '/api/whatsapp-drain' }
+    { method: 'POST', prefix: '/api/whatsapp-drain' },
+    // Servicio a servicio: cada ruta valida x-bot-secret en whatsapp.js.
+    { method: 'GET', prefix: '/api/whatsapp-bot-config' },
+    { method: 'POST', prefix: '/api/whatsapp-reaction' }
 ];
 
 function isPublicRoute(req) {
@@ -1999,10 +2009,13 @@ app.post('/api/admin/analytics-presence', (req, res) => {
 
 // --- Rutas de autenticación ---
 
-app.post('/api/auth/login', rateLimitMiddleware, async (req, res) => {
+app.post('/api/auth/login', rateLimitMiddleware, authLoginLimiter.middleware, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
         const { username, password } = req.body || {};
-        if (!username || !password) {
+        if (typeof username !== 'string' || typeof password !== 'string'
+            || !username.trim() || !password || username.length > 128 || Buffer.byteLength(password, 'utf8') > 1024) {
+            authLoginLimiter.recordFailure(req);
             return res.status(400).json({ success: false, message: 'Usuario y contraseña son obligatorios.' });
         }
 
@@ -2011,17 +2024,25 @@ app.post('/api/auth/login', rateLimitMiddleware, async (req, res) => {
             return res.status(503).json({ success: false, message: 'No hay credenciales de administrador configuradas en el servidor.' });
         }
 
-        // Comparación de usuario sin filtrar por timing (longitud fija) + bcrypt para la contraseña.
-        const usernameMatches = String(username) === String(creds.username);
-        const passwordMatches = await bcrypt.compare(String(password), creds.passwordHash);
+        // Siempre verifica la contraseña con bcrypt, incluso si el usuario no coincide.
+        const usernameMatches = username.trim() === String(creds.username);
+        const passwordMatches = await bcrypt.compare(password, creds.passwordHash);
 
         if (!usernameMatches || !passwordMatches) {
-            addLog(`Intento de login fallido para usuario "${username}".`);
+            authLoginLimiter.recordFailure(req);
+            addLog('Intento de inicio de sesión fallido.');
             return res.status(401).json({ success: false, message: 'Usuario o contraseña incorrectos.' });
         }
 
+        await new Promise((resolve, reject) => {
+            req.session.regenerate(error => error ? reject(error) : resolve());
+        });
         req.session.isAuthenticated = true;
         req.session.username = creds.username;
+        await new Promise((resolve, reject) => {
+            req.session.save(error => error ? reject(error) : resolve());
+        });
+        authLoginLimiter.reset(req);
         const token = createAuthToken(creds.username, creds.tokenEpoch);
         addLog(`Login correcto: ${creds.username}`);
         return res.json({ success: true, username: creds.username, token });
@@ -3035,6 +3056,28 @@ app.delete('/api/pedidos/:id', async (req, res) => {
         return res.json({ success: true, deletedId: req.params.id, stockRestaurado: resultadoStock });
     } catch (error) {
         return res.status(500).json({ success: false, message: 'Error al eliminar el pedido', error: error.message });
+    }
+});
+
+app.post('/api/pedidos/:id/enviar-factura-grupo', async (req, res) => {
+    try {
+        if (req.body && req.body.force !== undefined && typeof req.body.force !== 'boolean') {
+            return res.status(400).json({ success: false, message: 'force debe ser booleano.' });
+        }
+        const pedido = await getSecondaryPushRecord(PEDIDOS_RTDB_PATH, req.params.id);
+        if (!pedido) {
+            return res.status(404).json({ success: false, message: 'Pedido no encontrado.' });
+        }
+        if (!global.whatsappMod || typeof global.whatsappMod.enqueueManualInvoice !== 'function') {
+            return res.status(503).json({ success: false, message: 'El módulo de WhatsApp no está disponible.' });
+        }
+        const result = await global.whatsappMod.enqueueManualInvoice(
+            pedido, pedido.id, Boolean(req.body && req.body.force)
+        );
+        return res.status(result.status).json(result.body);
+    } catch (error) {
+        addLog(`ERROR en envío manual de factura ${req.params.id}: ${error.message}`);
+        return res.status(500).json({ success: false, message: 'No se pudo encolar la factura.' });
     }
 });
 
@@ -4625,6 +4668,7 @@ const whatsappMod = setupWhatsAppMod(app, {
   fetchFn: fetch,
   rateLimitMiddleware,
   checkUsuarioReincidente,
+  markPedidoEntregado: markPedidoEntregadoDesdeReaccion,
 });
 global.whatsappMod = whatsappMod;
 

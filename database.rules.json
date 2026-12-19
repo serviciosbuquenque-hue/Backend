@@ -7,7 +7,7 @@
     "whatsapp_queue": {
       ".read": false,
       ".write": false,
-      ".indexOn": ["status", "createdAt", "dueAt", "leaseUntil"]
+      ".indexOn": ["status", "createdAt", "dueAt", "leaseUntil", "whatsappMessageId"]
     },
     "whatsapp_queue_meta": {
       ".read": false,
@@ -28,6 +28,9 @@
     "whatsapp_bot_lock": {
       ".read": false,
       ".write": false
+    },
+    "pedidos_asignados": {
+      ".indexOn": ["pedido_origen_id"]
     }
   }
 }

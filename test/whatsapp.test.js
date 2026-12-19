@@ -11,6 +11,7 @@ const {
   renderPlantilla,
   calcularProgramacionFacturaGrupo,
 } = require('../whatsapp');
+const { markPedidoEntregadoDesdeReaccion } = require('../whatsapp-order-reaction');
 
 function createDatabase(initial = {}) {
   const values = { ...initial };
@@ -109,7 +110,15 @@ function responseRecorder() {
   };
 }
 
-function setupTestApp({ config = {}, fetchFn = async () => { throw new Error('unexpected bot call'); }, databaseFactory = createDatabase, checkUsuarioReincidente = async () => false } = {}) {
+function setupTestApp({
+  config = {},
+  fetchFn = async () => { throw new Error('unexpected bot call'); },
+  databaseFactory = createDatabase,
+  checkUsuarioReincidente = async () => false,
+  markPedidoEntregado = async () => ({ updated: true }),
+  nowFn,
+  randomFn,
+} = {}) {
   const primary = createDatabase();
   const secondary = databaseFactory(config ? { whatsapp_config: config } : {});
   const app = createWhatsAppApp();
@@ -122,6 +131,9 @@ function setupTestApp({ config = {}, fetchFn = async () => { throw new Error('un
     fetchFn,
     rateLimitMiddleware: null,
     checkUsuarioReincidente,
+    markPedidoEntregado,
+    nowFn,
+    randomFn,
   });
   return { app, primary, secondary, ...whatsapp };
 }
@@ -249,6 +261,62 @@ test('la prueba predeterminada simula sin contactar al bot y opt-out no se regis
   assert.equal(app.routes.has('POST /api/whatsapp-optout'), false);
 });
 
+test('la prueba del sticker simula sin contactar al bot y el envío real usa el grupo configurado', async () => {
+  const originalBotUrl = process.env.WHATSAPP_BOT_URL;
+  const originalBotSecret = process.env.WHATSAPP_BOT_SECRET;
+  process.env.WHATSAPP_BOT_URL = 'https://bot.test';
+  process.env.WHATSAPP_BOT_SECRET = 'test-secret';
+  const botCalls = [];
+  const { app } = setupTestApp({
+    config: { enabled: true, grupoEnabled: true, grupoJid: '12345@g.us', dryRun: false },
+    fetchFn: async (url, options) => {
+      botCalls.push({ url, options });
+      return { status: 200, text: async () => '{"success":true}' };
+    },
+  });
+
+  try {
+    const handler = app.routes.get('POST /api/whatsapp-sticker-test');
+    const simulated = responseRecorder();
+    await handler({ body: {} }, simulated);
+    assert.equal(simulated.body.simulated, true);
+    assert.equal(botCalls.length, 0);
+
+    const real = responseRecorder();
+    await handler({ body: { confirmRealSend: true } }, real);
+    assert.equal(real.statusCode, 200);
+    assert.equal(real.body.success, true);
+    assert.equal(botCalls.length, 1);
+    assert.equal(botCalls[0].url, 'https://bot.test/enviar-sticker-cierre');
+    assert.equal(botCalls[0].options.headers['x-bot-secret'], 'test-secret');
+    const payload = JSON.parse(botCalls[0].options.body);
+    assert.equal(payload.grupoJid, '12345@g.us');
+    assert.match(payload.dedupeKey, /^TEST-STICKER-/);
+  } finally {
+    if (originalBotUrl === undefined) delete process.env.WHATSAPP_BOT_URL;
+    else process.env.WHATSAPP_BOT_URL = originalBotUrl;
+    if (originalBotSecret === undefined) delete process.env.WHATSAPP_BOT_SECRET;
+    else process.env.WHATSAPP_BOT_SECRET = originalBotSecret;
+  }
+});
+
+test('la prueba real del sticker requiere desactivar dryRun y tener un grupo configurado', async () => {
+  let fetchCalls = 0;
+  const dryRun = setupTestApp({
+    config: { enabled: true, grupoEnabled: true, grupoJid: '12345@g.us', dryRun: true },
+    fetchFn: async () => { fetchCalls++; },
+  });
+  const dryRunResponse = responseRecorder();
+  await dryRun.app.routes.get('POST /api/whatsapp-sticker-test')({ body: { confirmRealSend: true } }, dryRunResponse);
+  assert.equal(dryRunResponse.statusCode, 409);
+
+  const noGroup = setupTestApp({ config: { enabled: true, grupoJid: '', dryRun: false } });
+  const noGroupResponse = responseRecorder();
+  await noGroup.app.routes.get('POST /api/whatsapp-sticker-test')({ body: {} }, noGroupResponse);
+  assert.equal(noGroupResponse.statusCode, 409);
+  assert.equal(fetchCalls, 0);
+});
+
 test('la configuración rechaza el interruptor de reincidencia y valida límites', async () => {
   const { app, primary, secondary } = setupTestApp();
   const handler = app.routes.get('PUT /api/whatsapp-config');
@@ -261,10 +329,188 @@ test('la configuración rechaza el interruptor de reincidencia y valida límites
   assert.equal(invalid.statusCode, 400);
 
   const valid = responseRecorder();
-  await handler({ body: { grupoJid: '12345@g.us', grupoSincronizado: false } }, valid);
+  await handler({ body: { grupoJid: '12345@g.us', grupoSincronizado: false, closingStickerEnabled: false } }, valid);
   assert.equal(valid.statusCode, 200);
   assert.equal(secondary.values.whatsapp_config.grupoSincronizado, false);
+  assert.equal(secondary.values.whatsapp_config.closingStickerEnabled, false);
   assert.equal(primary.values.whatsapp_config, undefined);
+
+  const invalidStickerSetting = responseRecorder();
+  await handler({ body: { closingStickerEnabled: 'yes' } }, invalidStickerSetting);
+  assert.equal(invalidStickerSetting.statusCode, 400);
+});
+
+test('el sticker de cierre se encola una sola vez dentro de la ventana local', async () => {
+  const { enqueueDailyClosingSticker, secondary } = setupTestApp({
+    config: { enabled: true, grupoEnabled: true, grupoJid: '12345@g.us', dryRun: false },
+    databaseFactory: createQueueDatabase,
+    randomFn: () => 0.5,
+  });
+  const beforeWindow = Date.parse('2026-11-28T15:59:00-05:00');
+  const duringWindow = Date.parse('2026-11-28T16:30:00-05:00');
+
+  assert.equal(await enqueueDailyClosingSticker(beforeWindow), false);
+  assert.equal(await enqueueDailyClosingSticker(duringWindow), true);
+  assert.equal(await enqueueDailyClosingSticker(duringWindow), false);
+
+  const job = secondary.values['whatsapp_queue/2026-11-28__sticker-cierre'];
+  assert.equal(job.tipo, 'sticker-cierre');
+  assert.equal(job.payload.grupoJid, '12345@g.us');
+  const localTime = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'America/Havana',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date(job.scheduledAt));
+  const [hour, minute] = localTime.split(':').map(Number);
+  assert.ok(hour === 16 && minute >= 0 && minute < 45);
+});
+
+test('el sticker diario no se encola cuando está deshabilitado', async () => {
+  const { enqueueDailyClosingSticker, secondary } = setupTestApp({
+    config: { enabled: true, grupoEnabled: true, closingStickerEnabled: false, grupoJid: '12345@g.us', dryRun: false },
+    databaseFactory: createQueueDatabase,
+  });
+  const duringWindow = Date.parse('2026-11-28T16:30:00-05:00');
+
+  assert.equal(await enqueueDailyClosingSticker(duringWindow), false);
+  assert.equal(secondary.values['whatsapp_queue/2026-11-28__sticker-cierre'], undefined);
+});
+
+test('desactivar el sticker diario omite también un envío que ya estaba encolado', async () => {
+  const jobId = '2026-11-28__sticker-cierre';
+  const { drainQueue, secondary } = setupTestApp({
+    config: { enabled: true, grupoEnabled: true, closingStickerEnabled: false, grupoJid: '12345@g.us', dryRun: false },
+    databaseFactory: initial => createQueueDatabase({
+      ...initial,
+      [`whatsapp_queue/${jobId}`]: {
+        tipo: 'sticker-cierre',
+        status: 'pending',
+        closingDay: '2026-11-28',
+        scheduledAt: Date.now() - 5000,
+        dueAt: Date.now() - 5000,
+        payload: { grupoJid: '12345@g.us', dedupeKey: jobId },
+      },
+    }),
+    nowFn: () => Date.parse('2026-11-28T16:30:00-05:00'),
+  });
+
+  await drainQueue('test-sticker-disable');
+  assert.equal(secondary.values[`whatsapp_queue/${jobId}`].status, 'skipped');
+});
+
+test('el envío manual encola una factura una vez y exige confirmación para duplicados', async () => {
+  const { enqueueManualInvoice, secondary } = setupTestApp({
+    config: { enabled: true, grupoEnabled: true, grupoJid: '12345@g.us', dryRun: false },
+    databaseFactory: createQueueDatabase,
+  });
+  const order = {
+    orderNumber: 'BS-MAN-42',
+    nombre_comprador: 'Cliente',
+    precio_compra_total: 20,
+    compras: [{ name: 'Producto', quantity: 2, unitPrice: 10 }],
+  };
+
+  const queued = await enqueueManualInvoice(order, 'pedido-origen-42');
+  assert.equal(queued.status, 202);
+  assert.equal(queued.body.queued, true);
+  const job = secondary.values['whatsapp_queue/BS-MAN-42__grupo-manual'];
+  assert.equal(job.pedidoId, 'pedido-origen-42');
+  assert.equal(job.payload.grupoJid, '12345@g.us');
+  assert.equal(job.payload.items[0].nombre, 'Producto');
+
+  const duplicate = await enqueueManualInvoice(order, 'pedido-origen-42');
+  assert.equal(duplicate.status, 409);
+  assert.equal(duplicate.body.alreadyQueued, true);
+});
+
+test('una reacción ✅ solo marca entregado el pedido vinculado a la factura del grupo', async () => {
+  const originalSecret = process.env.WHATSAPP_BOT_SECRET;
+  process.env.WHATSAPP_BOT_SECRET = 'test-secret';
+  const updatedOrders = [];
+  try {
+    const { app, secondary } = setupTestApp({
+      config: { enabled: true, grupoEnabled: true, grupoJid: '12345@g.us' },
+      databaseFactory: createQueueDatabase,
+      markPedidoEntregado: async id => {
+        updatedOrders.push(id);
+        return { updated: true };
+      },
+    });
+    secondary.values['whatsapp_queue/BS-REACTION__grupo'] = {
+      tipo: 'grupo',
+      status: 'sent',
+      pedidoId: 'pedido-origen-reaction',
+      orderNumber: 'BS-REACTION',
+      whatsappMessageId: 'wa-message-42',
+      whatsappGroupJid: '12345@g.us',
+    };
+
+    const handler = app.routes.get('POST /api/whatsapp-reaction');
+    const res = responseRecorder();
+    await handler({
+      header: name => name === 'x-bot-secret' ? 'test-secret' : '',
+      body: { messageId: 'wa-message-42', groupJid: '12345@g.us', emoji: '✅' },
+    }, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.updated, true);
+    assert.equal(res.body.orderNumber, 'BS-REACTION');
+    assert.deepEqual(updatedOrders, ['pedido-origen-reaction']);
+
+    const otherGroup = responseRecorder();
+    await handler({
+      header: name => name === 'x-bot-secret' ? 'test-secret' : '',
+      body: { messageId: 'wa-message-42', groupJid: '98765@g.us', emoji: '✅' },
+    }, otherGroup);
+    assert.equal(otherGroup.body.ignored, true);
+    assert.deepEqual(updatedOrders, ['pedido-origen-reaction']);
+  } finally {
+    if (originalSecret === undefined) delete process.env.WHATSAPP_BOT_SECRET;
+    else process.env.WHATSAPP_BOT_SECRET = originalSecret;
+  }
+});
+
+test('la marca de entregado actualiza todas las asignaciones del mismo pedido y no reescribe las ya entregadas', async () => {
+  const records = {
+    'assigned-1': { pedido_origen_id: 'origin-1', entregado: false },
+    'assigned-2': { pedido_origen_id: 'origin-1', entregado: 'false' },
+    'assigned-3': { pedido_origen_id: 'origin-1', entregado: true },
+    'assigned-other': { pedido_origen_id: 'origin-2', entregado: false },
+  };
+  const writes = [];
+  const rtdb = {
+    ref(path) {
+      const query = {};
+      const ref = {
+        orderByChild(key) { query.key = key; return ref; },
+        equalTo(value) { query.value = value; return ref; },
+        once: async () => ({
+          val: () => Object.fromEntries(Object.entries(records).filter(([, value]) => value[query.key] === query.value)),
+        }),
+        update: async patch => {
+          writes.push(path);
+          const id = path.split('/').pop();
+          records[id] = { ...records[id], ...patch };
+        },
+      };
+      return ref;
+    },
+  };
+  let invalidations = 0;
+  const invalidate = () => { invalidations++; };
+
+  const result = await markPedidoEntregadoDesdeReaccion(rtdb, 'origin-1', invalidate);
+  assert.equal(result.updated, true);
+  assert.equal(result.updatedCount, 2);
+  assert.deepEqual(writes.sort(), ['pedidos_asignados/assigned-1', 'pedidos_asignados/assigned-2']);
+  assert.equal(records['assigned-3'].entregado, true);
+  assert.equal(records['assigned-other'].entregado, false);
+  assert.equal(invalidations, 1);
+
+  const alreadyDelivered = await markPedidoEntregadoDesdeReaccion(rtdb, 'origin-1', invalidate);
+  assert.deepEqual(alreadyDelivered, { updated: false, reason: 'ya_entregado' });
+  assert.equal(invalidations, 1);
 });
 
 test('el bot ya no registra listeners de mensajes entrantes para baja', () => {
@@ -316,7 +562,7 @@ test('el hook del pedido entrega factura y DM al bot sin usar el drain manual', 
       if (url.endsWith('/enviar-factura-grupo')) {
         notifyInvoiceStarted();
         await new Promise(resolve => { releaseInvoice = resolve; });
-        return { status: 200, text: async () => '{"success":true}' };
+        return { status: 200, text: async () => '{"success":true,"messageId":"wa-invoice-1"}' };
       }
       if (url.endsWith('/api/check-wsp')) {
         return { status: 200, json: async () => ({ existe: true }) };
@@ -362,6 +608,8 @@ test('el hook del pedido entrega factura y DM al bot sin usar el drain manual', 
     }
 
     assert.equal(secondary.values['whatsapp_queue/BS-AUTO-1__grupo']?.status, 'sent');
+    assert.equal(secondary.values['whatsapp_queue/BS-AUTO-1__grupo']?.whatsappMessageId, 'wa-invoice-1');
+    assert.equal(secondary.values['whatsapp_queue/BS-AUTO-1__grupo']?.whatsappGroupJid, '12345@g.us');
     assert.equal(secondary.values['whatsapp_queue/BS-AUTO-1__cliente']?.status, 'sent');
     const invoiceCall = botCalls.find(call => call.url.endsWith('/enviar-factura-grupo'));
     const customerCall = botCalls.find(call => call.url.endsWith('/notificar-pedido'));

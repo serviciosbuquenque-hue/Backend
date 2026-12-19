@@ -15,6 +15,9 @@ const WHATSAPP_QUEUE_PATH = 'whatsapp_queue';
 const WHATSAPP_DAYCOUNT_PATH = 'whatsapp_daycount';
 const WHATSAPP_DM_RATE_PATH = 'whatsapp_dm_rate/nextAllowedAt';
 const WHATSAPP_TIMEZONE = 'America/Havana';
+const CLOSING_STICKER_START_MINUTE = 16 * 60;
+const CLOSING_STICKER_END_MINUTE = 17 * 60;
+const CLOSING_STICKER_SCHEDULE_SPAN_MS = 45 * 60 * 1000;
 const CUSTOMER_DM_MIN_INTERVAL_MS = 90000;
 const QUEUE_PAGE_SIZE = 100;
 const MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
@@ -25,6 +28,7 @@ const DRAIN_POLL_INTERVAL_MS = 2 * 60 * 1000;
 const DEFAULT_CONFIG = {
   enabled: true,
   grupoEnabled: true,
+  closingStickerEnabled: true,
   clienteEnabled: false, // fase 2
   onlyReincidentes: true, // fase 2: no desactivar sin aviso (riesgo reporte/baneo)
   grupoJid: '',
@@ -181,7 +185,11 @@ function parseHHMM(s) {
 }
 
 function setupWhatsApp(app, deps) {
-  const { rtdb, getSecondaryRtdb, admin, addLog, requireAuth, fetchFn, rateLimitMiddleware, checkUsuarioReincidente } = deps;
+  const {
+    rtdb, getSecondaryRtdb, admin, addLog, requireAuth, fetchFn,
+    rateLimitMiddleware, checkUsuarioReincidente, markPedidoEntregado,
+    nowFn = Date.now, randomFn = Math.random,
+  } = deps;
 
   const queueDb = () => {
     const secondary = getSecondaryRtdb();
@@ -362,6 +370,70 @@ function setupWhatsApp(app, deps) {
     return payload;
   }
 
+  async function enqueueManualInvoice(orderData, pedidoId, force = false) {
+    const cfg = await getConfig();
+    if (!orderData || !pedidoId) return { status: 400, body: { success: false, message: 'Pedido inválido.' } };
+    if (!cfg.enabled || cfg.grupoEnabled === false) {
+      return { status: 409, body: { success: false, message: 'El envío de WhatsApp al grupo está deshabilitado.' } };
+    }
+    if (!cfg.grupoJid) return { status: 409, body: { success: false, message: 'Configura primero el grupo de pedidos.' } };
+    if (cfg.dryRun) return { status: 409, body: { success: false, message: 'Desactiva el modo de prueba para enviar facturas reales.' } };
+
+    const orderNumber = String(orderData.orderNumber || orderData.numero_orden || '').trim();
+    if (!orderNumber) return { status: 400, body: { success: false, message: 'El pedido no tiene número de orden.' } };
+
+    const automaticId = queueDocId(orderNumber, 'grupo');
+    const automaticJob = (await queueDb().ref(`${WHATSAPP_QUEUE_PATH}/${automaticId}`).once('value')).val();
+    if (automaticJob && ['pending', 'sending'].includes(automaticJob.status)) {
+      return { status: 409, body: { success: false, alreadyQueued: true, message: 'La factura ya está pendiente o enviándose.' } };
+    }
+    if (automaticJob && automaticJob.status === 'sent' && !force) {
+      return { status: 409, body: { success: false, alreadySent: true, message: 'La factura ya se envió automáticamente.' } };
+    }
+
+    const manualId = queueDocId(orderNumber, 'grupo-manual');
+    const ref = queueDb().ref(`${WHATSAPP_QUEUE_PATH}/${manualId}`);
+    const now = nowFn();
+    const payload = buildFacturaPayload(orderData, cfg);
+    payload.dedupeKey = `${manualId}-${now}`;
+    const job = {
+      orderNumber,
+      pedidoId: String(pedidoId),
+      tipo: 'grupo',
+      manual: true,
+      status: 'pending',
+      scheduledAt: now,
+      attempts: 0,
+      errorAttempts: 0,
+      rescheduleCount: 0,
+      payload,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const tx = await ref.transaction(current => {
+      if (current && ['pending', 'sending'].includes(current.status)) return;
+      if (current && current.status === 'sent' && !force) return;
+      return { ...job, dueAt: dueAtForJob(job) };
+    });
+    if (!tx || !tx.committed) {
+      const current = tx && tx.snapshot ? tx.snapshot.val() : null;
+      const alreadySent = current && current.status === 'sent';
+      return {
+        status: 409,
+        body: {
+          success: false,
+          alreadySent: Boolean(alreadySent),
+          alreadyQueued: Boolean(current && ['pending', 'sending'].includes(current.status)),
+          message: alreadySent ? 'La factura ya se envió anteriormente.' : 'La factura ya está pendiente o enviándose.',
+        },
+      };
+    }
+
+    addLog(`WhatsApp: reenvío manual de factura ${orderNumber} encolado (${manualId}).`);
+    triggerDrainBackground();
+    return { status: 202, body: { success: true, queued: true, jobId: manualId, orderNumber } };
+  }
+
   // Hook llamado desde /guardar-estadistica y /send-pedido (idempotente).
   // Coherencia factura↔DM: si el DM aplica y `grupoSincronizado` está activo,
   // ambos jobs comparten la misma hora de envío T (delay + ventana de
@@ -483,6 +555,7 @@ function setupWhatsApp(app, deps) {
   let drainWatchdogTimer = null;
   let lastMaintenanceAt = 0;
   let lastCleanupAt = 0;
+  let lastClosingStickerScheduleDay = '';
   let drainReadStats = { startedAt: Date.now(), queries: 0, rows: 0, bytes: 0 };
 
   function scheduleBackgroundDrain(origen = 'hook') {
@@ -708,6 +781,11 @@ function setupWhatsApp(app, deps) {
       let processed = 0, sent = 0;
       const cfg = await getConfig();
       if (!cfg.enabled) return { claimed: 0, skipped: 'disabled' };
+      try {
+        await enqueueDailyClosingSticker(nowFn());
+      } catch (error) {
+        addLog(`WARN: no se pudo programar el sticker diario: ${error.message}`);
+      }
       const pendientes = await listPendingJobs(10);
       for (const cand of pendientes) {
         if (Date.now() - started > DRAIN_TIMEOUT_MS - 5000) break;
@@ -857,6 +935,40 @@ function setupWhatsApp(app, deps) {
     if (archivados > 0) addLog(`WhatsApp: ${archivados} job(s) fallidos viejos archivados (>${FAILED_ARCHIVE_AFTER_DAYS}d).`);
   }
 
+  async function enqueueDailyClosingSticker(now = nowFn()) {
+    const { dayKey, minutes } = havanaParts(new Date(now));
+    if (minutes < CLOSING_STICKER_START_MINUTE || minutes >= CLOSING_STICKER_END_MINUTE) return false;
+    if (lastClosingStickerScheduleDay === dayKey) return false;
+
+    const cfg = await getConfig();
+    if (!cfg.enabled || cfg.grupoEnabled === false || cfg.closingStickerEnabled === false || !cfg.grupoJid || cfg.dryRun) return false;
+
+    const randomValue = Number(randomFn());
+    const fraction = Number.isFinite(randomValue) ? Math.max(0, Math.min(0.999999, randomValue)) : 0;
+    const startAt = zonedTimeToUtc(`${dayKey}T16:00:00`, WHATSAPP_TIMEZONE).getTime();
+    const scheduledAt = startAt + Math.floor(fraction * CLOSING_STICKER_SCHEDULE_SPAN_MS);
+    const id = queueDocId(dayKey, 'sticker-cierre');
+    const job = {
+      tipo: 'sticker-cierre',
+      status: 'pending',
+      closingDay: dayKey,
+      scheduledAt,
+      attempts: 0,
+      errorAttempts: 0,
+      rescheduleCount: 0,
+      payload: { grupoJid: cfg.grupoJid, dedupeKey: id },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const created = await enqueueJob(id, job);
+    lastClosingStickerScheduleDay = dayKey;
+    if (created) {
+      addLog(`WhatsApp: sticker de cierre programado para ${dayKey} entre 16:00 y 16:45 (hora de La Habana).`);
+      armDueTimer(scheduledAt);
+    }
+    return created;
+  }
+
   async function processJob(job, cfg) {
     const now = Date.now();
     cfg = await getConfig();
@@ -881,6 +993,7 @@ function setupWhatsApp(app, deps) {
       addLog(`WhatsApp dryRun: ${job.id} marcado sent sin llamar al bot.`);
       return;
     }
+    if (job.tipo === 'sticker-cierre') return processClosingStickerJob(job, cfg);
     if (job.tipo === 'cliente') return processClienteJob(job, cfg);
     return processGrupoJob(job, cfg);
   }
@@ -892,6 +1005,11 @@ function setupWhatsApp(app, deps) {
       // Freno de emergencia: lectura fresca (sin memo) justo antes del envío.
       const currentCfg = await getConfig({ fresh: true });
       const laneEnabled = job.tipo === 'cliente' ? currentCfg.clienteEnabled === true : currentCfg.grupoEnabled !== false;
+      if (job.tipo === 'sticker-cierre' && currentCfg.closingStickerEnabled === false) {
+        await updateJob(job.id, { status: 'skipped', lastError: 'sticker de cierre deshabilitado en la configuración' });
+        addLog(`WhatsApp: sticker de cierre ${job.closingDay} omitido porque está deshabilitado.`);
+        return;
+      }
       if (!currentCfg.enabled || !laneEnabled) {
         logReprogramacion(!currentCfg.enabled ? 'pausado: WhatsApp deshabilitado' : `pausado: carril ${job.tipo} deshabilitado`, currentCfg);
         await updateJob(job.id, {
@@ -904,7 +1022,12 @@ function setupWhatsApp(app, deps) {
       const resp = await callBot(botPath, job.payload);
       if (resp.status === 200) {
         if (countsTowardCustomerDailyCap(job)) await incrDayCount(dayKey);
-        await updateJob(job.id, { status: 'sent', sentAt: now, lastError: null });
+        const sentPatch = { status: 'sent', sentAt: now, lastError: null };
+        if (resp.data && resp.data.messageId) {
+          sentPatch.whatsappMessageId = String(resp.data.messageId);
+          sentPatch.whatsappGroupJid = String(job.payload && (job.payload.grupoJid || job.payload.telefono) || '');
+        }
+        await updateJob(job.id, sentPatch);
         addLog(`WhatsApp: ${etiqueta} ${job.orderNumber} enviado.`);
         return;
       }
@@ -915,7 +1038,12 @@ function setupWhatsApp(app, deps) {
           const retry = await callBot(botPath, job.payload);
           if (retry.status === 200) {
             if (countsTowardCustomerDailyCap(job)) await incrDayCount(dayKey);
-            await updateJob(job.id, { status: 'sent', sentAt: Date.now(), lastError: null });
+            const sentPatch = { status: 'sent', sentAt: Date.now(), lastError: null };
+            if (retry.data && retry.data.messageId) {
+              sentPatch.whatsappMessageId = String(retry.data.messageId);
+              sentPatch.whatsappGroupJid = String(job.payload && (job.payload.grupoJid || job.payload.telefono) || '');
+            }
+            await updateJob(job.id, sentPatch);
             return;
           }
         }
@@ -964,6 +1092,27 @@ function setupWhatsApp(app, deps) {
   async function processGrupoJob(job, cfg) {
     // Factura interna: inmediata, sin horario ni cap.
     return enviarConPolitica(job, cfg, '/enviar-factura-grupo', 'Factura');
+  }
+
+  async function processClosingStickerJob(job, cfg) {
+    const { dayKey, minutes } = havanaParts(new Date(nowFn()));
+    if (dayKey !== job.closingDay || minutes < CLOSING_STICKER_START_MINUTE || minutes >= CLOSING_STICKER_END_MINUTE) {
+      await updateJob(job.id, { status: 'skipped', lastError: 'fuera de la ventana diaria 16:00–17:00' });
+      addLog(`WhatsApp: sticker de cierre ${job.closingDay} omitido fuera de la ventana.`);
+      return;
+    }
+    const currentCfg = await getConfig({ fresh: true });
+    if (currentCfg.closingStickerEnabled === false) {
+      await updateJob(job.id, { status: 'skipped', lastError: 'sticker de cierre deshabilitado en la configuración' });
+      addLog(`WhatsApp: sticker de cierre ${job.closingDay} omitido porque está deshabilitado.`);
+      return;
+    }
+    if (!currentCfg.grupoJid) {
+      await updateJob(job.id, { status: 'failed', lastError: 'sin grupo configurado para el sticker de cierre' });
+      return;
+    }
+    job.payload = { ...job.payload, grupoJid: currentCfg.grupoJid };
+    return enviarConPolitica(job, currentCfg, '/enviar-sticker-cierre', 'Sticker de cierre');
   }
 
   // Fase 2 (apagada): horario + calentamiento + teléfono solo para cliente.
@@ -1030,6 +1179,61 @@ function setupWhatsApp(app, deps) {
   }
 
   // ---------------- Endpoints (todos con requireAuth) ----------------
+  app.get('/api/whatsapp-bot-config', async (req, res) => {
+    const expected = botSecret();
+    if (!expected || !timingSafeEqualStr(req.header('x-bot-secret'), expected)) {
+      return res.status(401).json({ success: false, message: 'No autorizado' });
+    }
+    try {
+      const cfg = await getConfig();
+      return res.json({ success: true, grupoJid: cfg.grupoJid || '' });
+    } catch (error) {
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  });
+
+  app.post('/api/whatsapp-reaction', async (req, res) => {
+    const expected = botSecret();
+    if (!expected || !timingSafeEqualStr(req.header('x-bot-secret'), expected)) {
+      return res.status(401).json({ success: false, message: 'No autorizado' });
+    }
+    const { messageId, groupJid, emoji } = req.body || {};
+    if (typeof messageId !== 'string' || !messageId.trim() || messageId.length > 200
+        || typeof groupJid !== 'string' || !/^[0-9]+(?:-[0-9]+)*@g\.us$/.test(groupJid)
+        || emoji !== '✅') {
+      return res.status(400).json({ success: false, message: 'Reacción inválida.' });
+    }
+
+    try {
+      const cfg = await getConfig();
+      if (!cfg.enabled || cfg.grupoEnabled === false || cfg.grupoJid !== groupJid) {
+        return res.json({ success: true, updated: false, ignored: true, reason: 'grupo_no_seleccionado' });
+      }
+      const snapshot = await queueDb().ref(WHATSAPP_QUEUE_PATH)
+        .orderByChild('whatsappMessageId').equalTo(messageId.trim()).limitToFirst(10).once('value');
+      const matched = Object.values(snapshot.val() || {}).find(job =>
+        job && job.tipo === 'grupo' && job.status === 'sent' && job.pedidoId
+        && job.whatsappGroupJid === groupJid
+      );
+      if (!matched) {
+        return res.json({ success: true, updated: false, ignored: true, reason: 'mensaje_no_vinculado' });
+      }
+      if (typeof markPedidoEntregado !== 'function') {
+        throw new Error('No está configurada la actualización de pedidos asignados.');
+      }
+      const result = await markPedidoEntregado(String(matched.pedidoId));
+      return res.json({
+        success: true,
+        updated: Boolean(result && result.updated),
+        orderNumber: matched.orderNumber || '',
+        reason: result && result.reason || null,
+      });
+    } catch (error) {
+      addLog(`ERROR procesando reacción ✅: ${error.message}`);
+      return res.status(500).json({ success: false, message: 'No se pudo actualizar el pedido.' });
+    }
+  });
+
   app.get('/api/whatsapp-config', requireAuth, async (req, res) => {
     res.json({ success: true, config: await getConfig() });
   });
@@ -1039,10 +1243,10 @@ function setupWhatsApp(app, deps) {
       if (Object.prototype.hasOwnProperty.call(patch, 'onlyReincidentes')) {
         return res.status(400).json({ success: false, message: 'onlyReincidentes está fijado y no se puede cambiar.' });
       }
-      const allowed = ['enabled', 'grupoEnabled', 'grupoSincronizado', 'clienteEnabled', 'grupoJid', 'delayMinSec', 'delayMaxSec', 'templates', 'horarioInicio', 'horarioFin', 'maxPorDia', 'tiendaNombre', 'subtitulo', 'operador', 'pie', 'dryRun'];
+      const allowed = ['enabled', 'grupoEnabled', 'grupoSincronizado', 'closingStickerEnabled', 'clienteEnabled', 'grupoJid', 'delayMinSec', 'delayMaxSec', 'templates', 'horarioInicio', 'horarioFin', 'maxPorDia', 'tiendaNombre', 'subtitulo', 'operador', 'pie', 'dryRun'];
       const next = {};
       for (const k of allowed) if (patch[k] !== undefined) next[k] = patch[k];
-      for (const key of ['enabled', 'grupoEnabled', 'grupoSincronizado', 'clienteEnabled', 'dryRun']) {
+      for (const key of ['enabled', 'grupoEnabled', 'grupoSincronizado', 'closingStickerEnabled', 'clienteEnabled', 'dryRun']) {
         if (next[key] !== undefined && typeof next[key] !== 'boolean') {
           return res.status(400).json({ success: false, message: `${key} debe ser booleano.` });
         }
@@ -1077,8 +1281,19 @@ function setupWhatsApp(app, deps) {
       }
       await queueDb().ref(WHATSAPP_CONFIG_PATH).update(next);
       configCache = { at: 0, value: null }; // el panel y los envíos ven el cambio ya
+      let botGroupSynced = null;
+      if (Object.prototype.hasOwnProperty.call(next, 'grupoJid')) {
+        try {
+          const sync = await callBot('/configurar-grupo-reacciones', { grupoJid: next.grupoJid });
+          botGroupSynced = sync.status === 200;
+          if (!botGroupSynced) addLog(`WARN: grupo guardado pero no sincronizado con el bot (HTTP ${sync.status}).`);
+        } catch (error) {
+          botGroupSynced = false;
+          addLog(`WARN: grupo guardado pero no sincronizado con el bot: ${error.message}`);
+        }
+      }
       addLog(`WhatsApp config actualizada: ${Object.keys(next).join(',')}`);
-      res.json({ success: true, config: await getConfig() });
+      res.json({ success: true, config: await getConfig(), botGroupSynced });
     } catch (e) { res.status(500).json({ success: false, message: e.message }); }
   });
   app.get('/api/whatsapp-queue', requireAuth, async (req, res) => {
@@ -1255,6 +1470,34 @@ function setupWhatsApp(app, deps) {
       res.status(out.status).json({ success: out.status === 200, testId, bot: out.data });
     } catch (e) { res.status(500).json({ success: false, message: e.message }); }
   });
+  app.post('/api/whatsapp-sticker-test', requireAuth, async (req, res) => {
+    try {
+      const cfg = await getConfig();
+      if (!cfg.enabled) return res.status(409).json({ success: false, message: 'Bot deshabilitado: activa "Bot habilitado" primero.' });
+      if (cfg.grupoEnabled === false) return res.status(409).json({ success: false, message: 'El envío al grupo está deshabilitado.' });
+      if (!/^[0-9]+(?:-[0-9]+)*@g\.us$/.test(String(cfg.grupoJid || ''))) {
+        return res.status(409).json({ success: false, message: 'Configura un grupo válido antes de probar el sticker.' });
+      }
+
+      const testId = `TEST-STICKER-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+      const confirmedRealSend = req.body && req.body.confirmRealSend === true;
+      if (!confirmedRealSend) {
+        return res.json({
+          success: true,
+          simulated: true,
+          testId,
+          grupoJid: cfg.grupoJid,
+          message: 'Simulación completada: no se contactó al bot ni se envió el sticker.',
+        });
+      }
+      if (cfg.dryRun) {
+        return res.status(409).json({ success: false, message: 'Desactiva el modo prueba en seco para enviar el sticker real.' });
+      }
+
+      const out = await callBot('/enviar-sticker-cierre', { grupoJid: cfg.grupoJid, dedupeKey: testId });
+      res.status(out.status).json({ success: out.status === 200, simulated: false, testId, bot: out.data });
+    } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+  });
   // Drain manual desde el panel (con login, sin secreto de cron).
   // Corre el drain en segundo plano y devuelve el diagnóstico actual para
   // que el panel muestre la causa si la cola no avanza.
@@ -1299,7 +1542,17 @@ function setupWhatsApp(app, deps) {
     if (typeof bootTimer.unref === 'function') bootTimer.unref();
   }
 
-  return { getConfig, hookAfterOrder, drainQueue, queueDocId, dentroDeHorario, proximaVentanaMs, havanaParts };
+  return {
+    getConfig,
+    hookAfterOrder,
+    enqueueManualInvoice,
+    enqueueDailyClosingSticker,
+    drainQueue,
+    queueDocId,
+    dentroDeHorario,
+    proximaVentanaMs,
+    havanaParts,
+  };
 }
 
 module.exports = {
